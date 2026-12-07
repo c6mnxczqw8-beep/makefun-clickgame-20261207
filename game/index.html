@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Clockwork Attic — Pip and the Missing Moon Key</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #171226; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: 1280px; height: 800px; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1280" height="800"></canvas>
+<script>
+'use strict';
+/* =====================================================================
+   THE CLOCKWORK ATTIC — Pip and the Missing Moon Key
+   An original point-and-click adventure in one file: canvas art, no
+   assets, no network. Three rooms, one remembering NPC, one puzzle
+   chain: brass key -> toy chest -> moon crank; watering can -> pump ->
+   Fern the plant -> sun-seed; crank + seed -> the tower clock -> the
+   moon gate opens.
+   ===================================================================== */
+const cv = document.getElementById('stage');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 800;
+const SCENE_H = 588;          // painted scene: y 0..588
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');
+const SEED = parseInt(params.get('seed') || '7', 10);
+
+/* ---------- tiny seeded random, for hand-drawn wobble ---------- */
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ---------- game state ---------- */
+const ITEMS = {
+  key:   { name: 'Brass Key',    colour: '#e8b64c' },
+  can:   { name: 'Watering Can', colour: '#7fb6c9' },
+  crank: { name: 'Moon Crank',   colour: '#c98fb0' },
+  seed:  { name: 'Sun-Seed',     colour: '#f2d060' },
+};
+const state = {
+  mode: 'title',              // title | play | end
+  room: 'attic',              // attic | garden | tower
+  inv: [],                    // item ids, in pickup order
+  selected: null,             // selected inventory item id
+  flags: {
+    chestOpen: false, canFull: false, fernWatered: false,
+    fernMet: false, crankFitted: false, wound: false,
+  },
+  say: '',                    // current dialogue line
+  speaker: '',                // who is talking ('' = narration)
+  hover: null,                // hotspot under the mouse
+  muted: false,
+};
+const pip = { x: 640, y: 512, tx: 640, ty: 512, face: 1, walk: 0, pending: null };
+
+function say(speaker, text) { state.speaker = speaker; state.say = text; }
+function has(item) { return state.inv.includes(item); }
+function give(item) { if (!has(item)) state.inv.push(item); }
+function drop(item) { state.inv = state.inv.filter((i) => i !== item); if (state.selected === item) state.selected = null; }
+
+/* ---------- sound: small WebAudio chimes ---------- */
+let audioCtx = null;
+function beep(freq, dur, type, vol, when) {
+  if (state.muted || SHOT) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audioCtx.currentTime + (when || 0);
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.06, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t); o.stop(t + dur);
+  } catch (e) { /* no audio: the game still plays */ }
+}
+const sfx = {
+  pickup() { beep(660, 0.12, 'triangle', 0.07); beep(990, 0.16, 'triangle', 0.06, 0.08); },
+  unlock() { beep(392, 0.1, 'square', 0.05); beep(587, 0.14, 'square', 0.05, 0.09); beep(880, 0.22, 'triangle', 0.06, 0.18); },
+  splash() { beep(300, 0.25, 'sine', 0.05); beep(210, 0.3, 'sine', 0.04, 0.1); },
+  chime()  { beep(1046, 0.3, 'sine', 0.06); beep(1318, 0.4, 'sine', 0.05, 0.12); },
+  bell()   { beep(523, 0.8, 'sine', 0.08); beep(784, 0.9, 'sine', 0.06, 0.15); beep(1046, 1.2, 'sine', 0.05, 0.3); },
+  step()   { beep(180, 0.05, 'sine', 0.015); },
+};
+
+/* =====================================================================
+   HOTSPOTS — every room: id, label, rect, verb line, action
+   ===================================================================== */
+const ROOMS = {
+  attic: {
+    title: 'The Clockwork Attic',
+    hotspots: [
+      { id: 'key', label: 'Brass key on the shelf', x: 150, y: 205, w: 120, h: 74,
+        gone: () => has('key') || state.flags.chestOpen,
+        act() {
+          give('key'); sfx.pickup();
+          say('Pip', 'The brass key! Grandmother said: "One good turn deserves another." Now — what does it open?');
+        } },
+      { id: 'chest', label: 'Locked toy chest', x: 880, y: 400, w: 210, h: 120,
+        act() {
+          if (state.flags.chestOpen) { say('', 'The toy chest stands open and empty, smelling of cedar and birthdays.'); return; }
+          if (state.selected === 'key' || has('key')) {
+            state.flags.chestOpen = true; give('crank'); sfx.unlock();
+            say('Pip', 'It turns! Inside, under a wooden dragon: the MOON CRANK. The tower clock has been missing this for a year!');
+          } else {
+            say('Pip', 'Locked tight. The keyhole is small, round and very brass-shaped.');
+          }
+        } },
+      { id: 'window', label: 'Round window', x: 545, y: 90, w: 190, h: 190,
+        act() { say('', 'Through the round window: the garden below, the tower above — and no moon. The sky is holding its breath.'); } },
+      { id: 'sketch', label: 'Chalk clock sketch', x: 330, y: 150, w: 130, h: 150,
+        act() { say('', 'Grandmother\u2019s chalk sketch of the tower clock: a crank to wind it, and a golden seed as its counterweight. Both are missing.'); } },
+      { id: 'ladder', label: 'Ladder down to the garden', x: 1140, y: 300, w: 110, h: 240,
+        act() { goRoom('garden', 180, 512); say('', 'Down the ladder, into the smell of wet leaves and moonlight.'); } },
+    ],
+  },
+  garden: {
+    title: 'The Moonlit Conservatory',
+    hotspots: [
+      { id: 'can', label: 'Watering can', x: 120, y: 420, w: 130, h: 95,
+        gone: () => has('can') || has('seed'),
+        act() {
+          give('can'); sfx.pickup();
+          say('Pip', 'A watering can, dented exactly where I dropped it last spring. Still good.');
+        } },
+      { id: 'pump', label: 'Old pump', x: 320, y: 330, w: 110, h: 170,
+        act() {
+          if (!has('can')) { say('Pip', 'The pump works, but I have nothing to fill. My pockets are not waterproof. I checked.'); return; }
+          if (state.flags.canFull) { say('', 'The can is already full and sloshing.'); return; }
+          state.flags.canFull = true; sfx.splash();
+          say('Pip', 'Filled to the brim. Careful now — one sneeze and it is a flood.');
+        } },
+      { id: 'fern', label: 'Fern, the remembering plant', x: 560, y: 250, w: 190, h: 260,
+        act() { talkToFern(); } },
+      { id: 'gate', label: 'The Moon Gate', x: 950, y: 190, w: 210, h: 320,
+        act() {
+          say('', 'The Moon Gate is shut. A carved plaque reads: "I open when the tower clock strikes. Not before. Not for keys."');
+        } },
+      { id: 'steps', label: 'Stone steps to the tower', x: 60, y: 120, w: 130, h: 170,
+        act() { goRoom('tower', 1080, 512); say('', 'Up the cold stone steps, toward the sleeping clock.'); } },
+      { id: 'back', label: 'Ladder back to the attic', x: 1180, y: 60, w: 90, h: 130,
+        act() { goRoom('attic', 1080, 512); say('', 'Back up to the attic, where the dust dances in the lamplight.'); } },
+    ],
+  },
+  tower: {
+    title: 'The Clock Tower',
+    hotspots: [
+      { id: 'socket', label: 'Empty crank socket', x: 520, y: 210, w: 150, h: 130,
+        act() {
+          if (state.flags.crankFitted) { say('', 'The Moon Crank sits in its socket, gleaming, ready to be wound.'); return; }
+          if (state.selected === 'crank' || has('crank')) {
+            state.flags.crankFitted = true; drop('crank'); sfx.unlock();
+            say('Pip', 'The crank fits! But the clock still hangs limp — its golden counterweight is missing.');
+          } else {
+            say('Pip', 'An empty socket, crank-shaped. The clock cannot be wound without its crank.');
+          }
+        } },
+      { id: 'basket', label: 'Counterweight basket', x: 760, y: 300, w: 130, h: 110,
+        act() {
+          if (!has('seed')) { say('', 'An empty basket where the golden counterweight should hang. It wants something small, round and sunny.'); return; }
+          drop('seed'); sfx.chime();
+          say('Pip', 'Fern\u2019s sun-seed settles into the basket and glows like a tiny sunrise. Now — wind the clock!');
+          state.flags.seedPlaced = true;
+        } },
+      { id: 'wind', label: 'Wind the great clock', x: 300, y: 120, w: 560, h: 330,
+        act() {
+          if (!state.flags.crankFitted) { say('Pip', 'I push the hands — nothing. The clock needs its crank before it will listen to me.'); return; }
+          if (!state.flags.seedPlaced) { say('Pip', 'The crank turns half an inch and sighs back. Without its counterweight, the clock cannot hold the hour.'); return; }
+          state.flags.wound = true; sfx.bell();
+          state.mode = 'end';
+          say('Pip', 'IT STRIKES! Somewhere below, the Moon Gate is opening — and look, LOOK, the moon is coming home!');
+        } },
+      { id: 'down', label: 'Steps down to the garden', x: 1120, y: 330, w: 120, h: 190,
+        act() { goRoom('garden', 150, 512); say('', 'Down the steps, heart thumping like a small drum.'); } },
+    ],
+  },
+};
+
+function goRoom(room, x, y) {
+  state.room = room; pip.x = x; pip.y = y; pip.tx = x; pip.ty = y; state.selected = null;
+}
+
+/* Fern remembers: her lines change with what Pip did and carries. */
+function talkToFern() {
+  const f = state.flags;
+  if (state.selected === 'can' || (has('can') && f.canFull && state.selected === null && !f.fernWatered)) {
+    if (f.canFull && !f.fernWatered) {
+      f.fernWatered = true; state.flags.canFull = false; give('seed'); sfx.splash(); sfx.chime();
+      say('Fern', 'Ohhh. OH. You remembered the water, little keeper — nobody waters the witness. Take my sun-seed: the clock is hungry for it.');
+      return;
+    }
+  }
+  if (!f.fernMet) {
+    f.fernMet = true;
+    say('Fern', 'Pip. PIP. The moon is missing and I am THIRSTY. These two facts are related. Mostly the second one.');
+    return;
+  }
+  if (f.fernWatered) {
+    say('Fern', 'You watered me when I asked. I remember kindness, little keeper. The tower is waiting — crank, seed, strike!');
+    return;
+  }
+  if (has('crank')) {
+    say('Fern', 'You found the crank in the chest — I heard the lock from here. Now water me, and I shall pay in gold. Seed-gold.');
+    return;
+  }
+  if (has('can') && !f.canFull) {
+    say('Fern', 'A can! An EMPTY can. The pump, Pip. Even I know the pump, and I am a plant.');
+    return;
+  }
+  say('Fern', 'Thirsty. Missing-moon levels of thirsty. A full can, little keeper, and my memory is yours.');
+}
+
+/* =====================================================================
+   DRAWING — hand-painted canvas scenes
+   ===================================================================== */
+function wob(rand, amt) { return (rand() - 0.5) * amt; }
+function paintRect(rand, x, y, w, h, fill) {
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  ctx.moveTo(x + wob(rand, 3), y + wob(rand, 3));
+  ctx.lineTo(x + w + wob(rand, 3), y + wob(rand, 3));
+  ctx.lineTo(x + w + wob(rand, 3), y + h + wob(rand, 3));
+  ctx.lineTo(x + wob(rand, 3), y + h + wob(rand, 3));
+  ctx.closePath(); ctx.fill();
+}
+function line(x1, y1, x2, y2, colour, width) {
+  ctx.strokeStyle = colour; ctx.lineWidth = width || 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+function circle(x, y, r, fill) { ctx.fillStyle = fill; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+function text(str, x, y, size, colour, align, bold) {
+  ctx.fillStyle = colour; ctx.font = (bold ? 'bold ' : '') + size + 'px Georgia, serif';
+  ctx.textAlign = align || 'left'; ctx.fillText(str, x, y);
+}
+function wrap(str, x, y, maxW, size, colour, lineH) {
+  ctx.fillStyle = colour; ctx.font = size + 'px Georgia, serif'; ctx.textAlign = 'left';
+  const words = str.split(' '); let ln = '', yy = y;
+  for (const w of words) {
+    const t = ln ? ln + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && ln) { ctx.fillText(ln, x, yy); ln = w; yy += lineH; }
+    else ln = t;
+  }
+  if (ln) ctx.fillText(ln, x, yy);
+  return yy;
+}
+
+/* ---------- shared furniture ---------- */
+function drawPip(x, y, t) {
+  const bob = state.mode === 'play' && (Math.abs(pip.tx - pip.x) > 4) ? Math.sin(t / 90) * 4 : Math.sin(t / 600) * 1.5;
+  const yy = y + bob;
+  ctx.save(); ctx.translate(x, yy); ctx.scale(pip.face, 1);
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(0, 6 - bob, 30, 8, 0, 0, Math.PI * 2); ctx.fill();
+  // legs + boots
+  line(-10, -34, -12, -4, '#4a3b63', 9); line(10, -34, 12, -4, '#4a3b63', 9);
+  line(-12, -4, -20, -2, '#2c2338', 7); line(12, -4, 20, -2, '#2c2338', 7);
+  // coat
+  paintRect(mulberry(3), -24, -86, 48, 56, '#3f7d8c');
+  // scarf
+  paintRect(mulberry(4), -22, -92, 44, 12, '#e2703a');
+  line(16, -82, 26, -58, '#e2703a', 8);
+  // head
+  circle(0, -112, 24, '#f2c894');
+  // hair + cap
+  ctx.fillStyle = '#6b4226'; ctx.beginPath(); ctx.arc(0, -118, 24, Math.PI * 1.02, Math.PI * 1.98); ctx.fill();
+  paintRect(mulberry(5), -26, -140, 52, 14, '#2e6f5e');
+  line(24, -134, 44, -130, '#2e6f5e', 7);
+  circle(40, -138, 5, '#e8b64c');
+  // face: eyes + smile
+  circle(8, -112, 3, '#26203a'); circle(-10, -112, 3, '#26203a');
+  ctx.strokeStyle = '#26203a'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(0, -104, 8, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  // arm
+  line(20, -78, 32, -56, '#3f7d8c', 8);
+  ctx.restore();
+}
+function drawItemIcon(item, cx, cy, s) {
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(s, s);
+  if (item === 'key') {
+    circle(-8, 0, 9, 'none'); ctx.strokeStyle = '#e8b64c'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(-8, 0, 9, 0, Math.PI * 2); ctx.stroke();
+    line(1, 0, 22, 0, '#e8b64c', 5); line(16, 0, 16, 8, '#e8b64c', 5); line(22, 0, 22, 10, '#e8b64c', 5);
+  } else if (item === 'can') {
+    paintRect(mulberry(9), -16, -12, 32, 26, '#7fb6c9');
+    line(-16, -6, -26, -16, '#7fb6c9', 5); line(16, -10, 24, -4, '#7fb6c9', 5);
+    if (state.flags.canFull) { paintRect(mulberry(10), -16, -16, 32, 5, '#bfe6f5'); }
+  } else if (item === 'crank') {
+    circle(0, 0, 8, '#c98fb0'); line(0, 0, 0, -20, '#c98fb0', 6); line(0, -20, 14, -20, '#c98fb0', 6);
+    circle(15, -20, 5, '#e8b64c'); line(0, 0, 16, 10, '#c98fb0', 6); circle(17, 11, 5, '#e8b64c');
+  } else if (item === 'seed') {
+    circle(0, 0, 11, '#f2d060'); ctx.strokeStyle = '#e8a63c'; ctx.lineWidth = 3;
+    for (let i = 0; i < 8; i++) { const a = i / 8 * Math.PI * 2; line(Math.cos(a) * 13, Math.sin(a) * 13, Math.cos(a) * 18, Math.sin(a) * 18, '#e8a63c', 3); }
+    line(0, -11, 4, -20, '#5d8a4a', 4);
+  }
+  ctx.restore();
+}
+function drawHotspotMarks(room, t) {
+  const showAll = !!SHOT;
+  for (const hs of room.hotspots) {
+    if (hs.gone && hs.gone()) continue;
+    const hot = state.hover === hs;
+    if (!showAll && !hot) continue;
+    ctx.save();
+    ctx.strokeStyle = hot ? '#ffe9a3' : 'rgba(255,233,163,0.75)';
+    ctx.lineWidth = hot ? 4 : 3; ctx.setLineDash([10, 7]);
+    ctx.strokeRect(hs.x, hs.y, hs.w, hs.h);
+    ctx.setLineDash([]);
+    const pulse = 1 + Math.sin(t / 300) * 0.15;
+    ctx.translate(hs.x + hs.w / 2, hs.y - 14); ctx.scale(pulse, pulse);
+    ctx.fillStyle = '#ffe9a3';
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + i * (Math.PI * 2 / 5);
+      const a2 = a + Math.PI / 5;
+      ctx.lineTo(Math.cos(a) * 10, Math.sin(a) * 10);
+      ctx.lineTo(Math.cos(a2) * 4.5, Math.sin(a2) * 4.5);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    if (hot && !SHOT) {
+      ctx.fillStyle = 'rgba(20,14,36,0.88)';
+      const label = hs.label; ctx.font = 'bold 19px Georgia, serif';
+      const tw = ctx.measureText(label).width + 26;
+      ctx.fillRect(hs.x + hs.w / 2 - tw / 2, hs.y + hs.h + 8, tw, 32);
+      text(label, hs.x + hs.w / 2, hs.y + hs.h + 30, 19, '#ffe9a3', 'center', true);
+    }
+  }
+}
+
+/* ---------- rooms ---------- */
+function drawAttic(t) {
+  const r = mulberry(SEED * 31 + 1);
+  const g = ctx.createLinearGradient(0, 0, 0, SCENE_H);
+  g.addColorStop(0, '#4b3556'); g.addColorStop(1, '#2c2038');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, SCENE_H);
+  // roof beams
+  for (let i = 0; i < 6; i++) line(60 + i * 40, 0, 300 + i * 40, 300, '#241a30', 16);
+  line(0, 40, 1280, 190, '#241a30', 22); line(0, 190, 1280, 40, '#241a30', 22);
+  // floor
+  paintRect(r, 0, 470, 1280, 118, '#6e4f35');
+  for (let i = 0; i < 9; i++) line(0, 486 + i * 12, 1280, 484 + i * 12, '#5d4128', 2);
+  // round window with empty moon-sky
+  circle(640, 185, 98, '#1d2a4a'); ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.arc(640, 185, 98, 0, Math.PI * 2); ctx.stroke();
+  line(640, 90, 640, 280, '#8a6a42', 7); line(545, 185, 735, 185, '#8a6a42', 7);
+  for (let i = 0; i < 14; i++) circle(560 + r() * 170, 105 + r() * 160, 2, '#dfe8ff');
+  text('the moon is missing…', 640, 316, 19, '#aebfe8', 'center');
+  // chalk sketch
+  paintRect(r, 330, 150, 130, 150, '#33413a');
+  ctx.strokeStyle = '#e8e4d2'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(395, 205, 34, 0, Math.PI * 2); ctx.stroke();
+  line(395, 205, 395, 182, '#e8e4d2', 3); line(395, 205, 416, 214, '#e8e4d2', 3);
+  line(360, 268, 430, 268, '#e8e4d2', 3); line(368, 280, 422, 280, '#e8e4d2', 3);
+  // shelf with the brass key
+  paintRect(r, 130, 268, 240, 14, '#8a6a42');
+  paintRect(r, 150, 120, 60, 148, '#5d4128'); paintRect(r, 300, 120, 50, 148, '#4a3320');
+  if (!has('key') && !state.flags.chestOpen) {
+    ctx.save(); ctx.translate(228, 246); ctx.rotate(0.5); drawItemIcon('key', 0, 0, 1.5); ctx.restore();
+    text('✦', 262, 224, 22, '#ffe9a3', 'center');
+  }
+  // jars on the shelf
+  paintRect(r, 292, 226, 26, 42, '#7d94b8'); paintRect(r, 322, 236, 20, 32, '#b87d8a');
+  // toy chest
+  paintRect(r, 880, 452, 210, 68, '#7a4a2b');
+  ctx.fillStyle = '#8f5a33'; ctx.beginPath(); ctx.arc(985, 452, 105, Math.PI, 0); ctx.fill();
+  line(880, 452, 1090, 452, '#5d3a1e', 6);
+  paintRect(r, 968, 448, 34, 30, state.flags.chestOpen ? '#3a2c1c' : '#e8b64c');
+  if (state.flags.chestOpen) { line(890, 452, 852, 402, '#8f5a33', 12); text('open!', 985, 420, 20, '#ffe9a3', 'center', true); }
+  // ladder down
+  line(1162, 300, 1162, 540, '#8a6a42', 9); line(1228, 300, 1228, 540, '#8a6a42', 9);
+  for (let i = 0; i < 5; i++) line(1162, 336 + i * 46, 1228, 336 + i * 46, '#a37c4e', 7);
+  text('▼ garden', 1195, 286, 19, '#d8c9a8', 'center', true);
+  // hanging lamp
+  line(1020, 0, 1020, 84, '#241a30', 5); circle(1020, 104, 20, '#ffd98a');
+  ctx.fillStyle = 'rgba(255,217,138,0.13)'; ctx.beginPath(); ctx.arc(1020, 104, 90, 0, Math.PI * 2); ctx.fill();
+  // rug + scattered gears
+  ctx.fillStyle = '#7d3b4e'; ctx.beginPath(); ctx.ellipse(560, 540, 210, 30, 0, 0, Math.PI * 2); ctx.fill();
+  for (let i = 0; i < 5; i++) { circle(420 + i * 60, 420 + (i % 2) * 22, 10, '#9a8a6a'); circle(420 + i * 60, 420 + (i % 2) * 22, 4, '#2c2038'); }
+}
+function drawGarden(t) {
+  const r = mulberry(SEED * 31 + 2);
+  const g = ctx.createLinearGradient(0, 0, 0, SCENE_H);
+  g.addColorStop(0, '#1d2a4a'); g.addColorStop(0.6, '#274435'); g.addColorStop(1, '#1d3325');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, SCENE_H);
+  for (let i = 0; i < 40; i++) circle(r() * 1280, r() * 240, 2, '#dfe8ff');
+  // glasshouse arcs
+  ctx.strokeStyle = 'rgba(190,220,235,0.5)'; ctx.lineWidth = 6;
+  for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.arc(640, 620, 620 - i * 90, Math.PI, 0); ctx.stroke(); }
+  // ground
+  paintRect(r, 0, 488, 1280, 100, '#2e5238');
+  for (let i = 0; i < 26; i++) { const x = r() * 1280; line(x, 560, x + wob(r, 8), 528, '#3f704d', 4); }
+  // stone steps up (to tower)
+  for (let i = 0; i < 4; i++) paintRect(r, 52 + i * 6, 268 - i * 44, 130 - i * 10, 20, '#7c7f8c');
+  text('tower ▲', 118, 108, 19, '#d8dce8', 'center', true);
+  // pump
+  line(375, 330, 375, 470, '#5f707c', 14); line(375, 344, 428, 322, '#5f707c', 10);
+  circle(430, 322, 9, '#39434c'); paintRect(r, 348, 462, 60, 14, '#39434c');
+  line(352, 336, 322, 306, '#7d8b96', 7); circle(318, 302, 7, '#7d8b96');
+  // watering can on the ground
+  if (!has('can') && !has('seed')) { drawItemIcon('can', 185, 478, 1.6); }
+  // Fern — the remembering plant, in a big terracotta pot
+  paintRect(r, 596, 452, 120, 62, '#b4632f'); paintRect(r, 586, 438, 140, 18, '#c9743a');
+  const sway = Math.sin(t / 900) * 5;
+  ctx.strokeStyle = '#4f9e57'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+  for (let i = -2; i <= 2; i++) {
+    ctx.beginPath(); ctx.moveTo(656, 446);
+    ctx.quadraticCurveTo(656 + i * 34 + sway, 340, 656 + i * 62 + sway * 2, 268 + Math.abs(i) * 22); ctx.stroke();
+  }
+  circle(656, 330, 26, '#66bb6a');
+  circle(646, 324, 4, '#14301a'); circle(666, 324, 4, '#14301a');
+  ctx.strokeStyle = '#14301a'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(656, 336, 10, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  if (state.flags.fernWatered) { circle(700, 268, 15, '#f2d060'); text('♥ watered', 656, 232, 19, '#ffd9e2', 'center', true); }
+  else text('Fern', 656, 240, 21, '#cdeac0', 'center', true);
+  // the Moon Gate
+  ctx.fillStyle = '#565a6e'; ctx.fillRect(950, 250, 22, 262); ctx.fillRect(1138, 250, 22, 262);
+  ctx.beginPath(); ctx.arc(1055, 252, 94, Math.PI, 0); ctx.fill();
+  paintRect(r, 972, 300, 166, 212, '#3d4356');
+  line(1055, 306, 1055, 506, '#2c3040', 6);
+  circle(1032, 412, 8, '#e8b64c'); circle(1078, 412, 8, '#e8b64c');
+  ctx.strokeStyle = '#aeb6cc'; ctx.lineWidth = 3; ctx.strokeRect(996, 196, 118, 40);
+  text('THE MOON GATE', 1055, 222, 16, '#1d2a4a', 'center', true);
+  // fireflies
+  for (let i = 0; i < 8; i++) circle(120 + r() * 1000, 200 + r() * 300, 3, 'rgba(255,240,170,0.85)');
+  // ladder up to attic
+  line(1196, 66, 1196, 190, '#8a6a42', 8); line(1252, 66, 1252, 190, '#8a6a42', 8);
+  line(1196, 100, 1252, 100, '#a37c4e', 6); line(1196, 140, 1252, 140, '#a37c4e', 6);
+  text('▲ attic', 1224, 52, 17, '#d8c9a8', 'center', true);
+}
+function drawTower(t) {
+  const r = mulberry(SEED * 31 + 3);
+  const g = ctx.createLinearGradient(0, 0, 0, SCENE_H);
+  g.addColorStop(0, '#3a3350'); g.addColorStop(1, '#241e36');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, SCENE_H);
+  // stone wall bricks
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)'; ctx.lineWidth = 2;
+  for (let y = 30; y < 480; y += 44) { line(0, y, 1280, y); for (let x = (y % 88 === 30 ? 0 : 60); x < 1280; x += 120) line(x, y, x, y + 44); }
+  paintRect(r, 0, 486, 1280, 102, '#4c4235');
+  // the great clock face
+  circle(580, 285, 168, '#e9dfc4'); ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 14;
+  ctx.beginPath(); ctx.arc(580, 285, 168, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = '#57462a'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(580, 285, 140, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2;
+    line(580 + Math.cos(a) * 118, 285 + Math.sin(a) * 118, 580 + Math.cos(a) * 134, 285 + Math.sin(a) * 134, '#57462a', 5);
+  }
+  const handA = state.flags.wound ? -Math.PI / 2 : 2.2;
+  line(580, 285, 580 + Math.cos(handA) * 92, 285 + Math.sin(handA) * 92, '#2c2338', 10);
+  line(580, 285, 580 + Math.cos(0.7) * 122, 285 + Math.sin(0.7) * 122, '#2c2338', 7);
+  circle(580, 285, 13, '#8a6a42');
+  text(state.flags.wound ? 'almost midnight…' : 'stopped at tea-time', 580, 492, 20, '#d8c9a8', 'center');
+  // crank socket / fitted crank
+  if (state.flags.crankFitted) { ctx.save(); ctx.translate(595, 452); ctx.rotate(Math.sin(t / 400) * 0.06); drawItemIcon('crank', 0, 0, 1.9); ctx.restore(); }
+  else { circle(595, 452, 17, '#171226'); ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(595, 452, 17, 0, Math.PI * 2); ctx.stroke(); }
+  text('socket', 595, 424, 16, '#a89a7c', 'center');
+  // counterweight basket on its chain
+  line(825, 120, 825, 300, '#9a8a6a', 5);
+  paintRect(r, 762, 300, 126, 18, '#8a6a42'); paintRect(r, 770, 318, 110, 66, '#6e5230');
+  if (state.flags.seedPlaced) { drawItemIcon('seed', 825, 282, 1.7); text('the sun-seed glows', 825, 420, 18, '#ffe9a3', 'center', true); }
+  // pendulum
+  const pa = Math.sin(t / (state.flags.wound ? 500 : 4000)) * (state.flags.wound ? 0.35 : 0.03);
+  ctx.save(); ctx.translate(300, 130); ctx.rotate(pa);
+  line(0, 0, 0, 250, '#9a8a6a', 6); circle(0, 268, 34, '#c9a44e'); ctx.restore();
+  text('the pendulum', 300, 452, 16, '#a89a7c', 'center');
+  // gears
+  for (const [gx, gy, gr] of [[140, 300, 44], [205, 352, 30], [1080, 190, 38]]) {
+    circle(gx, gy, gr, '#7d7466'); circle(gx, gy, gr * 0.45, '#3a3350');
+    for (let i = 0; i < 8; i++) { const a = i / 8 * Math.PI * 2 + t / 3000; paintRect(mulberry(i + 1), gx + Math.cos(a) * gr - 6, gy + Math.sin(a) * gr - 6, 12, 12, '#7d7466'); }
+  }
+  // steps down
+  for (let i = 0; i < 4; i++) paintRect(r, 1120, 470 - i * 40, 130, 18, '#7c7f8c');
+  text('▼ garden', 1180, 316, 18, '#d8dce8', 'center', true);
+  // arched window, moonless
+  ctx.fillStyle = '#1d2a4a'; ctx.fillRect(960, 60, 90, 130);
+  ctx.beginPath(); ctx.arc(1005, 60, 45, Math.PI, 0); ctx.fill();
+}
+
+/* ---------- chrome: title bar, dialogue, inventory ---------- */
+function drawChrome(t) {
+  // room title
+  ctx.fillStyle = 'rgba(16,11,28,0.78)'; ctx.fillRect(0, 0, 340, 46);
+  text(ROOMS[state.room].title.toUpperCase(), 18, 31, 19, '#ffe9a3', 'left', true);
+  text(state.muted ? 'M: sound off' : 'M: sound on', 1262, 31, 15, '#9a92b8', 'right');
+  // dialogue panel
+  ctx.fillStyle = '#f4ead2'; ctx.fillRect(0, SCENE_H, W, 96);
+  ctx.fillStyle = '#8a6a42'; ctx.fillRect(0, SCENE_H, W, 5);
+  if (state.speaker) {
+    ctx.fillStyle = state.speaker === 'Fern' ? '#3f704d' : '#2e6f8e';
+    ctx.fillRect(18, SCENE_H + 14, 92, 30);
+    text(state.speaker, 64, SCENE_H + 36, 19, '#ffffff', 'center', true);
+  }
+  wrap(state.say || 'Click a glowing hotspot to look, take, talk or travel.', 128, SCENE_H + 38, 1120, 21, '#33291a', 26);
+  // inventory strip
+  ctx.fillStyle = '#241a30'; ctx.fillRect(0, SCENE_H + 96, W, H - SCENE_H - 96);
+  ctx.fillStyle = '#8a6a42'; ctx.fillRect(0, SCENE_H + 96, W, 4);
+  text('INVENTORY', 18, SCENE_H + 132, 17, '#cbbd96', 'left', true);
+  text(state.selected ? 'using: ' + ITEMS[state.selected].name + ' — click where it goes' : 'click an item to select it', 1262, SCENE_H + 132, 16, '#9a92b8', 'right');
+  for (let i = 0; i < 6; i++) {
+    const x = 18 + i * 104, y = SCENE_H + 146;
+    ctx.fillStyle = '#171126'; ctx.fillRect(x, y, 92, 56);
+    ctx.strokeStyle = '#574a75'; ctx.lineWidth = 2; ctx.strokeRect(x, y, 92, 56);
+    const item = state.inv[i];
+    if (item) {
+      if (state.selected === item) { ctx.strokeStyle = '#ffe9a3'; ctx.lineWidth = 4; ctx.strokeRect(x - 2, y - 2, 96, 60); }
+      drawItemIcon(item, x + 46, y + 24, 1.05);
+      text(ITEMS[item].name.replace(' ', '\n'), x + 46, y + 50, 1, '#241a30', 'center'); // spacing anchor (name drawn below)
+      ctx.fillStyle = '#e9dfc4'; ctx.font = '12px Georgia, serif'; ctx.textAlign = 'center';
+      ctx.fillText(ITEMS[item].name, x + 46, y + 51);
+    }
+  }
+  // objective reminder
+  const obj = !state.flags.chestOpen ? 'Goal: find a way to wind the tower clock.'
+    : !state.flags.fernWatered ? 'Goal: the crank is yours. Fern in the garden looks thirsty…'
+    : !state.flags.crankFitted ? 'Goal: take the sun-seed to the tower clock.'
+    : !state.flags.seedPlaced ? 'Goal: the clock needs its golden counterweight.'
+    : 'Goal: WIND THE CLOCK!';
+  text(obj, 700, SCENE_H + 176, 17, '#ffe9a3', 'left', true);
+}
+function drawTitle(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#241a38'); g.addColorStop(1, '#171126');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  circle(1010, 170, 74, '#e9dfc4'); circle(982, 148, 66, '#241a38');
+  text('THE CLOCKWORK', 640, 250, 74, '#ffe9a3', 'center', true);
+  text('ATTIC', 640, 336, 74, '#ffe9a3', 'center', true);
+  text('Pip and the Missing Moon Key', 640, 396, 30, '#cbbd96', 'center');
+  text('A point-and-click adventure in three rooms', 640, 448, 22, '#9a92b8', 'center');
+  drawPip(420, 640, t);
+  text('The moon is missing. The tower clock has stopped.', 640, 560, 24, '#e9dfc4', 'center');
+  text('Find the crank, water the witness, wind the clock.', 640, 596, 24, '#e9dfc4', 'center');
+  ctx.fillStyle = '#3f7d8c'; ctx.fillRect(490, 648, 300, 58);
+  text('CLICK TO BEGIN', 640, 686, 24, '#ffffff', 'center', true);
+}
+function drawEnd(t) {
+  const r = mulberry(SEED * 31 + 9);
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1d2a4a'); g.addColorStop(1, '#274435');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 50; i++) circle(r() * 1280, r() * 300, 2, '#dfe8ff');
+  // the moon, home again
+  circle(640, 220, 96, '#f4ead2'); circle(610, 196, 16, '#ddd0ae'); circle(676, 248, 12, '#ddd0ae'); circle(652, 176, 9, '#ddd0ae');
+  ctx.fillStyle = 'rgba(244,234,210,0.12)'; ctx.beginPath(); ctx.arc(640, 220, 150, 0, Math.PI * 2); ctx.fill();
+  // the open Moon Gate below
+  ctx.fillStyle = '#565a6e'; ctx.fillRect(520, 470, 20, 118); ctx.fillRect(740, 470, 20, 118);
+  ctx.beginPath(); ctx.arc(640, 472, 130, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#ffe9a3'; ctx.fillRect(548, 500, 84, 88); ctx.fillRect(648, 500, 84, 88);
+  drawPip(452, 584, t);
+  // Fern silhouette waving a frond
+  ctx.strokeStyle = '#4f9e57'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(842, 556); ctx.quadraticCurveTo(880, 478, 928, 488); ctx.stroke();
+  paintRect(r, 818, 552, 52, 30, '#b4632f');
+  text('THE END', 640, 420, 54, '#ffe9a3', 'center', true);
+  // dialogue + inventory stay on screen at the ending, like every scene
+  state.room = state.room || 'garden';
+  ctx.fillStyle = '#f4ead2'; ctx.fillRect(0, SCENE_H, W, 96);
+  ctx.fillStyle = '#8a6a42'; ctx.fillRect(0, SCENE_H, W, 5);
+  ctx.fillStyle = '#2e6f8e'; ctx.fillRect(18, SCENE_H + 14, 92, 30);
+  text('Pip', 64, SCENE_H + 36, 19, '#ffffff', 'center', true);
+  wrap(state.say || 'IT STRUCK! The Moon Gate swings open and the moon rolls home like it never left.', 128, SCENE_H + 38, 1120, 21, '#33291a', 26);
+  ctx.fillStyle = '#241a30'; ctx.fillRect(0, SCENE_H + 96, W, H - SCENE_H - 96);
+  ctx.fillStyle = '#8a6a42'; ctx.fillRect(0, SCENE_H + 96, W, 4);
+  text('INVENTORY', 18, SCENE_H + 132, 17, '#cbbd96', 'left', true);
+  for (let i = 0; i < 6; i++) {
+    const x = 18 + i * 104, y = SCENE_H + 146;
+    ctx.fillStyle = '#171126'; ctx.fillRect(x, y, 92, 56);
+    ctx.strokeStyle = '#574a75'; ctx.lineWidth = 2; ctx.strokeRect(x, y, 92, 56);
+    const item = state.inv[i];
+    if (item) {
+      drawItemIcon(item, x + 46, y + 24, 1.05);
+      ctx.fillStyle = '#e9dfc4'; ctx.font = '12px Georgia, serif'; ctx.textAlign = 'center';
+      ctx.fillText(ITEMS[item].name, x + 46, y + 51);
+    }
+  }
+  text('The moon is home. Bedtime, at last. — thanks for playing!', 700, SCENE_H + 176, 17, '#ffe9a3', 'left', true);
+}
+
+/* ---------- render ---------- */
+function draw(t) {
+  ctx.clearRect(0, 0, W, H);
+  if (state.mode === 'title') { drawTitle(t); return; }
+  if (state.mode === 'end') { drawEnd(t); return; }
+  const room = ROOMS[state.room];
+  if (state.room === 'attic') drawAttic(t);
+  if (state.room === 'garden') drawGarden(t);
+  if (state.room === 'tower') drawTower(t);
+  drawHotspotMarks(room, t || 0);
+  drawPip(pip.x, pip.y, t || 0);
+  drawChrome(t || 0);
+}
+
+/* ---------- interaction ---------- */
+function hotspotAt(mx, my) {
+  const room = ROOMS[state.room];
+  for (let i = room.hotspots.length - 1; i >= 0; i--) {
+    const hs = room.hotspots[i];
+    if (hs.gone && hs.gone()) continue;
+    if (mx >= hs.x && mx <= hs.x + hs.w && my >= hs.y && my <= hs.y + hs.h) return hs;
+  }
+  return null;
+}
+function inventoryAt(mx, my) {
+  if (my < SCENE_H + 146 || my > SCENE_H + 202) return null;
+  for (let i = 0; i < state.inv.length; i++) {
+    const x = 18 + i * 104;
+    if (mx >= x && mx <= x + 92) return state.inv[i];
+  }
+  return null;
+}
+cv.addEventListener('mousemove', (e) => {
+  const rect = cv.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  state.hover = state.mode === 'play' ? hotspotAt(mx, my) : null;
+  cv.style.cursor = state.hover || inventoryAt(mx, my) ? 'pointer' : 'default';
+});
+cv.addEventListener('click', (e) => {
+  if (SHOT) return;
+  const rect = cv.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  if (state.mode === 'title') { state.mode = 'play'; say('', 'The attic, past bedtime. The moon is missing, the clock is stopped, and Pip is on the case.'); sfx.chime(); return; }
+  if (state.mode === 'end') return;
+  const item = inventoryAt(mx, my);
+  if (item) { state.selected = state.selected === item ? null : item; beep(520, 0.06, 'triangle', 0.04); return; }
+  const hs = hotspotAt(mx, my);
+  if (hs) {
+    pip.tx = Math.max(60, Math.min(1220, hs.x + hs.w / 2));
+    pip.ty = 512;
+    pip.face = pip.tx >= pip.x ? 1 : -1;
+    pip.pending = hs;
+  } else if (my < SCENE_H) {
+    pip.tx = mx; pip.ty = 512; pip.face = mx >= pip.x ? 1 : -1; pip.pending = null;
+    state.selected = null;
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'm' || e.key === 'M') state.muted = !state.muted;
+  if ((e.key === ' ' || e.key === 'Enter') && state.mode === 'title') { state.mode = 'play'; say('', 'The attic, past bedtime. The moon is missing, the clock is stopped, and Pip is on the case.'); }
+});
+
+/* ---------- main loop: Pip walks, then acts ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!SHOT && state.mode === 'play') {
+    const dx = pip.tx - pip.x;
+    if (Math.abs(dx) > 4) {
+      const step = Math.sign(dx) * Math.min(Math.abs(dx), 340 * dt);
+      pip.x += step; pip.walk += dt;
+      if (Math.floor(pip.walk * 6) % 2 === 0 && Math.random() < 0.06) sfx.step();
+    } else if (pip.pending) {
+      const hs = pip.pending; pip.pending = null; hs.act();
+    }
+  }
+  draw(now);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- screenshot staging ---------- */
+function stageShot() {
+  if (!SHOT) return;
+  state.mode = 'play';
+  if (SHOT === 'attic') {
+    state.room = 'attic';
+    state.inv = ['key', 'can']; state.selected = 'key';
+    pip.x = 620; pip.y = 512; pip.tx = 620;
+    say('Pip', 'The brass key! One good turn deserves another — now, does it fit the toy chest?');
+  }
+  if (SHOT === 'garden') {
+    state.room = 'garden';
+    state.flags.chestOpen = true; state.flags.fernMet = true; state.flags.canFull = true;
+    state.inv = ['can', 'crank']; state.selected = 'can';
+    pip.x = 470; pip.y = 512; pip.tx = 470; pip.face = 1;
+    say('Fern', 'You remembered the water, little keeper — nobody waters the witness. Take my sun-seed: the clock is hungry for it.');
+  }
+  if (SHOT === 'tower') {
+    state.room = 'tower';
+    state.flags.chestOpen = true; state.flags.fernWatered = true; state.flags.crankFitted = true;
+    state.inv = ['seed', 'key']; state.selected = 'seed';
+    pip.x = 700; pip.y = 512; pip.tx = 700; pip.face = -1;
+    say('Pip', 'The crank is fitted! Now Fern\u2019s sun-seed goes in the basket — then I wind the moon home.');
+  }
+  if (SHOT === 'end') {
+    state.mode = 'end';
+    state.room = 'garden';
+    state.flags.chestOpen = true; state.flags.fernWatered = true;
+    state.flags.crankFitted = true; state.flags.seedPlaced = true; state.flags.wound = true;
+    state.inv = ['key', 'can'];
+    say('Pip', 'IT STRUCK! The Moon Gate swings open and the moon rolls home like it never left.');
+  }
+  draw(0);
+  window.__shotReady = true;
+}
+if (SHOT) { stageShot(); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
